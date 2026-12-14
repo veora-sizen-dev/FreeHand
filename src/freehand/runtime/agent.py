@@ -1720,10 +1720,14 @@ class Agent:
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
-            for text, images in self.take_pending():
+            pending = self.take_pending()
+            for text, images in pending:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
+            if pending:
+                # Make the merged user input visible to tools before the model can act on it.
+                self.save_transcript()
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
