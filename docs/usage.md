@@ -302,6 +302,10 @@ With `--json`, stdout carries one JSON object per line instead:
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
 | `result` | `status`, `summary`, `session`, `model`, `usage` | last |
 
+An empty task or an unmatched `--resume` ID produces just a `result` with `status: "error"` and a `summary`.
+A busy session also ends with an error result (exit 2). An interrupted turn ends with `status: "interrupted"`
+(exit 130).
+
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.
 
