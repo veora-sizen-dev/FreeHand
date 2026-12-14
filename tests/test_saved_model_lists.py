@@ -267,3 +267,13 @@ def test_the_terminal_model_command_uses_the_saved_list_without_fetching(tmp_pat
         assert calls == []
     finally:
         drv.quit()
+
+def test_a_relisted_model_set_clears_a_stored_model_the_list_no_longer_has(client):
+    cid = conn.add(client, config={"provider": "openai-chat", "auth": "none", "model": "a",
+                                   "api_base": "http://localhost:9000/v1"})
+    assert models(client, cid, ["a", "b"])["ok"] is True
+    assert session.read_settings()["connections"][cid]["config"]["model"] == "a"
+    models(client, cid, ["b", "c"])
+    profile = session.read_settings()["connections"][cid]
+    assert profile["models"] == ["b", "c"]
+    assert "model" not in profile["config"]
