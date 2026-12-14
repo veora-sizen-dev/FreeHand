@@ -16,7 +16,21 @@ def reply(k, output):
                       "output_tokens_details": {"reasoning_tokens": 5}}}
 
 
-def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut(tmp_path):
+def track_request_encodings(monkeypatch, key):
+    encoded: list[bytes] = []
+    dumps = json.dumps
+
+    def count_request_encoding(value, *args, **kwargs):
+        result = dumps(value, *args, **kwargs)
+        if isinstance(value, dict) and isinstance(value.get(key), list) and "model" in value:
+            encoded.append(result.encode("utf-8"))
+        return result
+
+    monkeypatch.setattr(json, "dumps", count_request_encoding)
+    return encoded
+
+
+def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut(tmp_path, monkeypatch):
     sent: list[bytes] = []
     edit = ("python3 -c \"import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['items']=d['items'][:1]; "
             "json.dump(d, open(p, 'w'))\" ")
@@ -43,7 +57,9 @@ def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut
         h = make_session(tmp_path, url)
         mod = load_runtime(h)
         mod.RETRY_DELAY_S = 0.01
-        assert mod.Agent(h).run() == 0
+        with monkeypatch.context() as patch:
+            encoded = track_request_encodings(patch, "input")
+            assert mod.Agent(h).run() == 0
     finally:
         server.shutdown()
         server.server_close()
@@ -51,6 +67,7 @@ def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut
     assert not [p for p in h.rglob("*.jsonl") if p.name in ("blobs.jsonl", "requests.jsonl")]   # not where the model looks
     r = calltrace.Reader(calltrace.trace_dir(h))
     assert sorted(r.requests) == [1, 2, 3, 4] and len(sent) == 4
+    assert encoded == sent
     for n in r.requests:                                       # exactly the bytes that went over the wire
         assert r.check(n) and json.dumps(r.body(n)).encode() == sent[n - 1]
     first = r.responses[1][0]
@@ -92,3 +109,36 @@ def test_removing_a_session_removes_its_trace(tmp_path):
     calltrace.Trace(calltrace.trace_dir(d)).put({"x": 1})
     assert cli.main(["sessions", "rm", d.name, "-y"]) == 0
     assert not d.exists() and not calltrace.trace_dir(d).exists()
+
+
+def test_chat_rebuilds_both_bodies_after_stream_options_are_rejected(tmp_path, monkeypatch):
+    sent: list[bytes] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            sent.append(raw)
+            if json.loads(raw).get("stream_options"):
+                return send_json(self, 400, {"error": {"message": "Unknown parameter: stream_options"}})
+            return send_json(self, 200, {
+                "choices": [{"message": {"role": "assistant", "content": "好了"}, "finish_reason": "stop"}],
+            })
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, provider="openai-chat")
+        (h / "task.md").write_text("读取结果", encoding="utf-8")
+        with monkeypatch.context() as patch:
+            encoded = track_request_encodings(patch, "messages")
+            assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    trace = calltrace.Reader(calltrace.trace_dir(h))
+    assert len(sent) == 2 and encoded == sent
+    assert "stream_options" in trace.body(1) and "stream_options" not in trace.body(2)
+    assert all(trace.check(n) and json.dumps(trace.body(n)).encode("utf-8") == sent[n - 1] for n in (1, 2))
