@@ -92,3 +92,46 @@ def test_removing_a_session_removes_its_trace(tmp_path):
     calltrace.Trace(calltrace.trace_dir(d)).put({"x": 1})
     assert cli.main(["sessions", "rm", d.name, "-y"]) == 0
     assert not d.exists() and not calltrace.trace_dir(d).exists()
+
+
+def test_trace_distinguishes_missing_chat_usage_from_an_explicit_zero(tmp_path, capsys):
+    from fake_providers import _Server, _sse
+    from freehand import cli, session
+    from freehand.runtime.agent import Agent
+
+    def respond(handler, index, body):
+        chunk = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        if index == 0:  # EOF after the final answer, before the requested usage chunk and [DONE]
+            _sse(handler, [(None, chunk)])
+        elif index == 1:
+            usage = {"prompt_tokens": 0, "completion_tokens": 0}
+            _sse(handler, [(None, chunk), (None, {"choices": [], "usage": usage}), (None, "[DONE]")])
+        else:           # a service that answers with JSON and reports only one count
+            send_json(handler, 200, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                                     "usage": {"completion_tokens": 3}})
+
+    srv = _Server(respond)
+    try:
+        session.write_settings({"provider": "openai-chat", "api_base": srv.url, "model": "offline"})
+        d = session.create(tmp_path, interactive=True)
+        agent = Agent(d)
+        agent.start()
+        for task in ("one", "two", "three"):
+            assert agent.submit(task) == ("replied", "ok")
+            assert agent.meta["usage_incomplete"]  # Even a complete second call leaves the first unmeasured.
+    finally:
+        srv.close()
+    assert len(srv.requests) == 3 and srv.requests[0]["stream_options"]["include_usage"]
+    reader = calltrace.Reader(calltrace.trace_dir(d))
+    first, second, third = (reader.responses[i][0] for i in (1, 2, 3))
+    assert first["usage"]["input_tokens"] is None and first["usage"]["output_tokens"] is None
+    assert first["missing_done"] and not second.get("missing_done") and not third.get("missing_done")
+    assert second["usage"]["input_tokens"] == second["usage"]["output_tokens"] == 0
+    assert third["usage"]["input_tokens"] is None and third["usage"]["output_tokens"] == 3
+    journal = [json.loads(line) for line in (d / "log" / "journal.jsonl").read_text().splitlines()]
+    flags = [e.get("usage_incomplete", False) for e in journal if e["kind"] == "model_call"]
+    assert flags == [True, False, True]
+    assert agent.meta["usage_incomplete"] and agent.meta["output_tokens"] == 3
+    assert cli.main(["trace", d.name]) == 0
+    out = capsys.readouterr().out
+    assert "ok · ? in, ? out · no [DONE]" in out and "ok · 0 in, 0 out" in out and "ok · ? in, 3 out" in out

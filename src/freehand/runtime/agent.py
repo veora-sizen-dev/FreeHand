@@ -1154,7 +1154,8 @@ class Agent:
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
-                      **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
+                      **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason", "missing_done")
+                         if out.get(k)})
         for summary in self._pending_summaries:
             self.journal("reasoning", text=summary)
         self._pending_summaries = []
@@ -1366,6 +1367,9 @@ class Agent:
         priced = str(self.cfg.get("model"))
         pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
+        missing = u.get("input_tokens") is None or u.get("output_tokens") is None
+        if missing:
+            m["usage_incomplete"] = True  # Later measured calls cannot fill this gap in the session totals.
         reported_cost = u.get("cost_usd")
         if pr:
             rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
@@ -1392,6 +1396,7 @@ class Agent:
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
                      **({"purpose": "compaction"} if self._compacting else {}),
+                     **({"usage_incomplete": True} if missing else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
